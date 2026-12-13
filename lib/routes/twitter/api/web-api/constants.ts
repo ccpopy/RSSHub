@@ -5,8 +5,8 @@ const baseUrl = 'https://x.com/i/api';
 // Initial gqlMap from fallback IDs, updated dynamically via initGqlMap()
 let gqlMap: Record<string, string> = buildGqlMap(fallbackIds);
 
-const initGqlMap = async (refresh = false) => {
-    const queryIds = await resolveQueryIds(refresh);
+const initGqlMap = async () => {
+    const queryIds = await resolveQueryIds();
     gqlMap = buildGqlMap(queryIds);
 };
 

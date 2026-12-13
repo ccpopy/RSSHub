@@ -3,45 +3,31 @@ import { ClientTransaction, fetchXDocument } from 'x-client-transaction-id';
 import { config } from '@/config';
 import cache from '@/utils/cache';
 
-const CACHE_KEY = 'twitter:x-client-transaction:v2';
-type TransactionKeys = { key: string; animationKey: string };
-let keysPromise: Promise<TransactionKeys> | undefined;
+// v2: entries cached by the pre-0.3 shim are `{}` and would leave `keyBytes` undefined until they expire.
+const cacheKey = 'twitter:x-client-transaction:v2';
 
-const getClientTransactionKeys = async (refresh = false): Promise<TransactionKeys> => {
-    if (!refresh) {
-        const cached = await cache.get(CACHE_KEY, false);
-        if (cached) {
-            try {
-                const keys = JSON.parse(cached) as TransactionKeys;
-                if (typeof keys.key === 'string' && keys.key && typeof keys.animationKey === 'string' && keys.animationKey) {
-                    return keys;
-                }
-            } catch {
-                // Rebuild invalid cached material from the current X client.
-            }
-        }
-    }
-    if (!keysPromise) {
-        keysPromise = (async () => {
-            try {
-                const document = await fetchXDocument();
-                const { key, animationKey } = (await ClientTransaction.create(document)) as unknown as TransactionKeys;
-                const keys = { key, animationKey };
-                // These materials rotate with X deployments, independently of the query IDs.
-                await cache.set(CACHE_KEY, JSON.stringify(keys), Math.min(config.cache.contentExpire, 900));
-                return keys;
-            } finally {
-                keysPromise = undefined;
-            }
-        })();
-    }
-    return keysPromise;
+// `x-client-transaction-id` >= 0.3 keeps the derived keys in a (private) `keys` field and `generateTransactionId`
+// throws `ClientTransactionNotInitializedError` unless it is set. `keys` is plain JSON, so it can go through the cache.
+type ClientTransactionKeys = { keyBytes: number[]; animationKey: string };
+
+const fetchClientTransactionKeys = async (): Promise<ClientTransactionKeys> => {
+    const document = await fetchXDocument();
+    const clientTransaction = (await ClientTransaction.create(document)) as unknown as { keys: ClientTransactionKeys };
+    return clientTransaction.keys;
 };
 
-export const refreshClientTransactionKeys = () => getClientTransactionKeys(true);
+// `refresh` skips the cached keys and overwrites them; used after X rejects a transaction id with 404.
+const getClientTransactionKeys = async (refresh: boolean): Promise<ClientTransactionKeys> => {
+    if (!refresh) {
+        return cache.tryGet(cacheKey, fetchClientTransactionKeys, config.cache.contentExpire, false);
+    }
+    const keys = await fetchClientTransactionKeys();
+    await cache.set(cacheKey, JSON.stringify(keys));
+    return keys;
+};
 
-export const getClientTransactionId = async (method: string, path: string) => {
-    const { key, animationKey } = await getClientTransactionKeys();
-    const clientTransaction = Object.assign(Object.create(ClientTransaction.prototype), { isInitialized: true });
-    return clientTransaction.generateTransactionId(method, path, undefined, key, animationKey);
+export const getClientTransactionId = async (method: string, path: string, refresh = false) => {
+    const keys = await getClientTransactionKeys(refresh);
+    const clientTransaction = Object.assign(Object.create(ClientTransaction.prototype), { keys });
+    return clientTransaction.generateTransactionId(method, path);
 };

@@ -4,8 +4,7 @@ import pMap from 'p-map';
 import type { DataItem } from '@/types';
 import cache from '@/utils/cache';
 import ofetch from '@/utils/ofetch';
-import { parseDate } from '@/utils/parse-date';
-import timezone from '@/utils/timezone';
+import { parseDate } from '@/utils/time';
 
 interface idNameMap {
     type: string;
@@ -26,6 +25,9 @@ interface UserArticleList {
     total: number;
 }
 
+// db2, i and club drop connections whose referer is on gamersky.com, which is what the request rewriter sends by default.
+const headers = { referer: 'about:blank' };
+
 export const getArticleList = async (nodeId) => {
     const response = await ofetch<ArticleList>(
         `https://db2.gamersky.com/LabelJsonpAjax.aspx?${new URLSearchParams({
@@ -39,6 +41,7 @@ export const getArticleList = async (nodeId) => {
             }),
         })}`,
         {
+            headers,
             parseResponse: (txt) => JSON.parse(txt.match(/\((.+)\);/)?.[1] ?? '{}'),
         }
     );
@@ -54,7 +57,7 @@ export const parseArticleList = (response: string) => {
             const a = ele.find('.tt').length ? ele.find('.tt') : ele.find('a');
             const title = a.text();
             const link = a.attr('href');
-            const pubDate = timezone(parseDate(ele.find('.time').text()), 8);
+            const pubDate = parseDate(ele.find('.time').text(), 8);
             const description = ele.find('.txt').text();
             if (!link) {
                 return;
@@ -83,7 +86,7 @@ const getArticle = async (item: DataItem): Promise<DataItem> => {
         content.find('img').each((_, item) => {
             if (item.attribs.src === 'http://image.gamersky.com/webimg13/zhuanti/common/blank.png') {
                 item.attribs.src = item.attribs['data-origin'];
-            } else if (item.attribs.src.endsWith('_S.jpg')) {
+            } else if (item.attribs.src?.endsWith('_S.jpg')) {
                 item.attribs.src = item.attribs.src.replace('_S.jpg', '.jpg');
             }
         });
@@ -105,22 +108,12 @@ export const getUserArticleList = async (userId: string) => {
             jsondata: JSON.stringify({ pageIndex: 1, pageSize: 20, userId }),
         })}`,
         {
+            headers,
             parseResponse: (txt) => JSON.parse(txt.slice(1, -2)),
         }
     );
     return response.body;
 };
-
-function parseUserTimestamp(timestamp?: string): Date | undefined {
-    if (!timestamp) {
-        return;
-    }
-    const date = parseDate(timestamp);
-    if (!Number.isFinite(date.getTime())) {
-        return;
-    }
-    return /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(timestamp) ? timezone(date, 8) : date;
-}
 
 export const parseUserArticleList = (body: string) => {
     const $ = load(body);
@@ -132,7 +125,7 @@ export const parseUserArticleList = (body: string) => {
         return {
             title: title.text(),
             link: title.attr('href'),
-            pubDate: parseUserTimestamp(e.attr('data-time')),
+            pubDate: parseDate(e.attr('data-time')!, 8),
             description: e.find('.qzcmt-content-txt span').text(),
         };
     });
@@ -145,7 +138,7 @@ export const parseUserArticleList = (body: string) => {
 
 export const getUserArticle = async (item: DataItem): Promise<DataItem> => {
     const detail = await cache.tryGet(`${item.link}#user-article-body`, async () => {
-        const response = await ofetch(item.link!);
+        const response = await ofetch(item.link!, { headers });
         const $ = load(response);
         return { description: $('.qzcmt-content-txt').html() };
     });

@@ -5,9 +5,11 @@ import { HTMLParser } from 'teleproto/extensions/html.js';
 import { returnBigInt } from 'teleproto/Helpers.js';
 import { getDisplayName } from 'teleproto/Utils.js';
 
+import { config } from '@/config';
 import type { DataItem } from '@/types';
 import cache from '@/utils/cache';
-import { parseDate } from '@/utils/parse-date';
+import { md5 } from '@/utils/hash';
+import { parseDate, toRFC822 } from '@/utils/time';
 
 import { getClient, getDocument, getFilename, unwrapMedia } from './client';
 
@@ -50,13 +52,14 @@ function getMessageMediaUrl(requestUrl: string, username: string, messageId: num
     const channelPathIndex = request.pathname.lastIndexOf('/telegram/channel/');
     const prefix = forwardedPrefix ?? (channelPathIndex === -1 ? '' : request.pathname.slice(0, channelPathIndex));
     const url = new URL(request.origin);
-    url.pathname = `${prefix.replace(/\/+$/, '')}/telegram/media/${username}/${messageId}`;
-    for (const key of ['key', 'code']) {
-        const value = request.searchParams.get(key);
-        if (value) {
-            url.searchParams.set(key, value);
-        }
+    url.pathname = `/telegram/media/${username}/${messageId}`;
+    if (config.accessKey) {
+        // The feed is cached and shared by every client allowed to read it, so it must not carry the requester's own
+        // key or code; the access code of the media path itself is the same for all of them and only opens that path.
+        // The reverse proxy strips the prefix before access control sees the path, so the code is computed without it.
+        url.searchParams.set('code', md5(url.pathname + config.accessKey));
     }
+    url.pathname = prefix.replace(/\/+$/, '') + url.pathname;
     return url.href;
 }
 
@@ -155,8 +158,12 @@ export default async function handler(ctx: Context) {
     const peer = new Api.InputPeerChannel(peerData);
 
     const entity = await client.getEntity(peer);
+    // The web preview uses the channel's primary username, including its original casing.
+    const primaryUsername = entity instanceof Api.Channel ? (entity.username ?? entity.usernames?.find((name) => name.active)?.username) : undefined;
 
     let attachments: string[] = [];
+    let captions: string[] = [];
+    let titleText = '';
     const messages = await client.getMessages(peer, { limit: 50 });
 
     const item: DataItem[] = [];
@@ -186,6 +193,11 @@ export default async function handler(ctx: Context) {
             }
         }
         attachments.unshift(...parts);
+        // any message of an album may have a caption; messages come newest first, so this keeps album order and the earliest caption sets the title
+        if (message.message) {
+            captions.unshift(`<p>${HTMLParser.unparse(message.message, message.entities).replaceAll('\n', '<br/>')}</p>`);
+            titleText = message.text;
+        }
         if (message.groupedId && messages[index + 1]?.groupedId?.eq(message.groupedId)) {
             continue;
         }
@@ -196,17 +208,19 @@ export default async function handler(ctx: Context) {
         let description = attachments.join('<br/>\n');
         attachments = []; // emitting these, buffer other ones
 
-        if (message.message) {
-            description += `<p>${HTMLParser.unparse(message.message, message.entities).replaceAll('\n', '<br/>')}</p>`;
-        }
+        // some senders repeat the same caption on every message of an album
+        description += [...new Set(captions)].join('');
+        captions = [];
 
-        const pubDate = message.date === undefined ? undefined : parseDate(message.date * 1000);
-        const title = message.text.split('\n', 1)[0] || pubDate?.toUTCString() || '';
+        const pubDate = parseDate(message.date * 1000)!;
+        const title = titleText.split('\n', 1)[0] || toRFC822(pubDate);
+        titleText = '';
         item.push({
             title,
             description,
             pubDate,
             link: `https://t.me/s/${username}/${message.id}`,
+            guid: primaryUsername ? `https://t.me/${primaryUsername}/${message.id}` : undefined,
             author: getDisplayName(message.sender ?? entity),
         });
     }

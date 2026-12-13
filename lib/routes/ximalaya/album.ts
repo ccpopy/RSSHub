@@ -5,7 +5,7 @@ import { config } from '@/config';
 import type { DataItem, Route } from '@/types';
 import cache from '@/utils/cache';
 import ofetch from '@/utils/ofetch';
-import { parseDate } from '@/utils/parse-date';
+import { parseDate } from '@/utils/time';
 
 import type { Album, MobileTrack, RichIntro, TrackInfoResponse } from './types';
 import { decryptUrl, getRandom16, getXmSign } from './utils';
@@ -44,7 +44,7 @@ function judgeTrue(str, ...validStrings) {
         return false;
     }
     str = str.toLowerCase();
-    if (isOneOf(str, ['true', '1'])) {
+    if (str === 'true' || str === '1') {
         return true;
     }
     for (const _s of validStrings) {
@@ -102,31 +102,33 @@ async function handler(ctx) {
     const albumCover = 'https:' + albumData.cover;
     const albumIntro = sanitizeHtml(albumData.detailRichIntro, { allowedTags: [], allowedAttributes: {} }); // Album introduction
     const albumCategory = albumData.categoryTitle; // Album category name
-    // A sort value of 1 means descending order
-    // const isAsc = albumData.store.AlbumDetailTrackList.sort === 0;
-    // The API uses isAsc=0 for ascending order and defaults to descending order.
-    const trackInfoApi = `https://mobile.ximalaya.com/mobile/v1/album/track/?albumId=${id}&pageSize=${pageSize}&pageId=`;
-    const trackInfoResponse = await ofetch<TrackInfoResponse>(trackInfoApi + '1', {
-        parseResponse: JSON.parse,
-    });
-    const playList = trackInfoResponse.data.list;
+    const getTracks = (albumOrder: boolean) =>
+        ofetch<TrackInfoResponse>(`https://mobile.ximalaya.com/mobile/others/ca/album/track/${id}/${albumOrder}/1/${pageSize}`, {
+            parseResponse: JSON.parse,
+        });
+    // `true` lists the tracks in the album's own order, which is oldest first unless `isRecordDesc` is set
+    let trackInfoResponse = await getTracks(true);
+    if (!trackInfoResponse.album.isRecordDesc) {
+        trackInfoResponse = await getTracks(false);
+    }
+    const playList = trackInfoResponse.tracks.list;
     await pMap(
         playList,
         async (item) => {
-            item.desc = item.intro;
+            const trackInfo = await cache.tryGet(`ximalaya:track:v2:${item.trackId}`, async () => {
+                const track = await ofetch<MobileTrack>(`https://m.ximalaya.com/tracks/${item.trackId}.json`);
+                return { url: track.play_path_64 ?? track.play_path_32 ?? track.play_path ?? '', intro: track.intro ?? '' };
+            });
+            item.desc = trackInfo.intro;
             if (shouldShowNote) {
                 const detail = await cache.tryGet(`ximalaya:trackRichInfo:v2:${item.trackId}`, async () => {
                     const trackRichInfoApi = `https://mobile.ximalaya.com/mobile-track/richIntro?trackId=${item.trackId}`;
                     const trackRichInfoResponse = await ofetch<RichIntro>(trackRichInfoApi);
                     return { richIntro: trackRichInfoResponse.richIntro };
                 });
-                item.desc = detail.richIntro || item.intro;
+                item.desc = detail.richIntro || trackInfo.intro;
             }
-            const playPath = await cache.tryGet(`ximalaya:track:${item.trackId}`, async () => {
-                const track = await ofetch<MobileTrack>(`https://m.ximalaya.com/tracks/${item.trackId}.json`);
-                return { url: track.play_path_64 ?? track.play_path_32 ?? track.play_path ?? '' };
-            });
-            item.playPathAacv224 = playPath.url;
+            item.playPathAacv224 = trackInfo.url;
         },
         { concurrency: 3, stopOnError: false }
     );
@@ -136,7 +138,7 @@ async function handler(ctx) {
         await pMap(
             playList,
             async (item) => {
-                const timestamp = Math.floor(Date.now());
+                const timestamp = Math.floor(Temporal.Now.instant().epochMilliseconds);
                 const trackPayInfoApi = `https://www.ximalaya.com/mobile-playpage/track/v3/baseInfo/${timestamp}?device=www2&trackQualityLevel=2&trackId=${item.trackId}`;
                 const data = await cache.tryGet('ximalaya:trackPayInfo' + trackPayInfoApi, async () => {
                     const trackPayInfoResponse = await ofetch(trackPayInfoApi, {
@@ -169,14 +171,14 @@ async function handler(ctx) {
         const trackId = item.trackId;
         const itunesItemImage = item.coverLarge.split('!', 1)[0];
         const link = `${baseUrl}/sound/${trackId}`;
-        const pubDate = !isNullish(item.createdAt) && getClockText(item.createdAt) && isFiniteClock(item.createdAt) ? parseDate(item.createdAt, 'x') : undefined;
+        const pubDate = parseDate(item.createdAt, 'x');
         const duration = item.duration; // Duration in seconds
         const enclosureUrl = item.playPathAacv224 || item.playPathAacv164;
         let resultItem: DataItem = {
             title,
             link,
             description: item.desc || '',
-            pubDate: pubDate && Number.isFinite(pubDate.getTime()) ? pubDate : undefined,
+            pubDate,
             itunes_item_image: itunesItemImage,
         };
         if (enclosureUrl) {
@@ -203,18 +205,4 @@ async function handler(ctx) {
         itunes_category: categoryDict[albumCategory] || albumCategory,
         item: resultItems,
     };
-}
-function isNullish(value: unknown): value is null | undefined {
-    return isOneOf(value, [null, undefined]);
-}
-function isOneOf<const T>(value: unknown, values: readonly T[]): value is T {
-    const candidates: readonly unknown[] = values;
-    return candidates.includes(value);
-}
-function getClockText(value: string | number): string {
-    return String(value).trim();
-}
-
-function isFiniteClock(value: string | number): boolean {
-    return Number.isFinite(Number(value));
 }
