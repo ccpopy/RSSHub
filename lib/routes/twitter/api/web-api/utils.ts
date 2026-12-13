@@ -85,7 +85,11 @@ export const twitterGot = async (
     const auth = await getAuth(30);
 
     if (!auth && !options?.allowNoAuth) {
-        throw new ConfigNotFoundError('No valid Twitter token found');
+        throw new ConfigNotFoundError(
+            config.twitter.authToken?.length
+                ? 'No valid Twitter token found: configured tokens are temporarily unavailable; check the earlier Twitter API error and wait for the cooldown.'
+                : 'No valid Twitter token found: configure TWITTER_AUTH_TOKEN.'
+        );
     }
 
     const requestUrl = `${url}?${queryString.stringify(params)}`;
@@ -179,6 +183,24 @@ export const twitterGot = async (
         responseData = null;
     }
 
+    const errorCodes = Array.isArray(responseData?.errors) ? responseData.errors.map((error: { code?: number }) => error.code).filter((code: unknown) => typeof code === 'number') : [];
+    const authError = errorCodes.includes(326)
+        ? 'X account temporarily locked; sign in to X and complete account verification'
+        : errorCodes.includes(64)
+          ? 'X account suspended'
+          : errorCodes.includes(89)
+            ? 'X authentication token invalid or expired'
+            : errorCodes.includes(32)
+              ? 'X could not authenticate the session'
+              : errorCodes.includes(353)
+                ? 'X CSRF cookie and header do not match'
+                : undefined;
+    if (response.status === 401 || response.status === 403) {
+        logger.warn(
+            `twitter: authentication rejected (HTTP ${response.status}, X codes: ${errorCodes.join(',') || 'none'}, content type: ${response.headers.get('content-type') || 'unknown'}, CSRF cookie: ${Boolean(jsonCookie.ct0)}${authError ? `, ${authError}` : ''})`
+        );
+    }
+
     // Handle rate limiting and auth errors
     const remaining = response.headers.get('x-rate-limit-remaining');
     const remainingInt = Number.parseInt(remaining || '0');
@@ -194,26 +216,11 @@ export const twitterGot = async (
             logger.debug(`twitter debug: twitter rate limit exceeded with status ${response.status}`);
             await cache.set(`${lockPrefix}${auth.token}`, '1', 2000);
         } else if (response.status === 403 || response.status === 401) {
-            // const newCookie = await login({
-            //     username: auth.username,
-            //     password: auth.password,
-            //     authenticationSecret: auth.authenticationSecret,
-            // });
-            // if (newCookie) {
-            //     logger.debug('twitter debug: reset twitter cookie');
-            //     await cache.set(`twitter:cookie:${auth.token}`, newCookie, config.cache.contentExpire);
-            //     await cache.set(`${lockPrefix}${auth.token}`, '', 1);
-            // } else {
-            config.twitter.authToken = config.twitter.authToken?.filter((token) => token !== auth.token);
-            // if (auth.username) {
-            //     config.twitter.username = config.twitter.username?.filter((username) => username !== auth.username);
-            // }
-            // if (auth.password) {
-            //     config.twitter.password = config.twitter.password?.filter((password) => password !== auth.password);
-            // }
-            logger.debug(`twitter debug: delete twitter cookie with status ${response.status}, remaining tokens: ${config.twitter.authToken?.length}`);
+            // Retain configured tokens so a temporary rejection can recover after the cooldown.
+            // Rebuild the cookie jar on the next attempt instead of renewing stale CSRF cookies.
+            await cache.set(`twitter:cookie:${auth.token}`, '', 1);
             await cache.set(`${lockPrefix}${auth.token}`, '1', 3600);
-            // }
+            logger.debug(`twitter debug: pause twitter cookie with status ${response.status} for 3600s`);
         } else {
             logger.debug('twitter debug: unlock twitter cookie with success');
             await cache.set(`${lockPrefix}${auth.token}`, '', 1);
@@ -234,7 +241,7 @@ export const twitterGot = async (
                 return twitterGot(refreshedUrl, params, { ...options, retryOnNotFound: false });
             }
         }
-        throw new Error(`Twitter API error: ${response.status}${operation ? ` (${operation})` : ''}`);
+        throw new Error(`Twitter API error: ${response.status}${operation ? ` (${operation})` : ''}${errorCodes.length ? ` [X code ${errorCodes.join(',')}]` : ''}${authError ? `: ${authError}` : ''}`);
     }
 
     if (auth?.token) {
